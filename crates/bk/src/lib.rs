@@ -469,17 +469,26 @@ impl Machine {
         w.bytes
     }
 
+    fn state_devices(&self) -> [bool; 6] {
+        [
+            self.config.fdd,
+            self.config.ay,
+            self.config.covox,
+            self.config.printer,
+            self.config.serial,
+            self.model() == Model::Bk0010 && self.config.irq2_50hz,
+        ]
+    }
+
     /// The model, fitted devices and ROMs: what a state needs to match.
     fn save_header(&self, w: &mut state::Writer) {
         w.u8(match self.model() {
             Model::Bk0010 => 0,
             Model::Bk0011m => 1,
         });
-        w.bool(self.config.fdd);
-        w.bool(self.config.ay);
-        w.bool(self.config.covox);
-        w.bool(self.config.printer);
-        w.bool(self.config.serial);
+        for fitted in self.state_devices() {
+            w.bool(fitted);
+        }
         w.u64(self.board.mem.rom_checksum());
     }
 
@@ -487,35 +496,58 @@ impl Machine {
     /// machine of the same model, with the same ROMs and devices. On error
     /// nothing changes.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.load_state_with(bytes, |_| Ok(()))
+    }
+
+    /// As [`Machine::load_state`], but let the host save outgoing disks
+    /// after validation and before replacing the machine. If the host
+    /// returns an error the current machine stays in use.
+    pub fn load_state_with(
+        &mut self,
+        bytes: &[u8],
+        before_restore: impl FnOnce(&Machine) -> Result<(), String>,
+    ) -> Result<(), String> {
         if bytes.get(..8) != Some(&state::MAGIC[..]) {
             return Err("not a BK save state".into());
         }
         let mut r = state::Reader::new(&bytes[8..]);
         let version = r.u16()?;
-        if version != state::VERSION {
+        if !matches!(version, 7 | state::VERSION) {
             return Err(format!(
-                "save state version {version}; this emulator reads version {}",
+                "unsupported save state version {version} (current version {})",
                 state::VERSION
             ));
         }
-        let mut expected = state::Writer::default();
-        self.save_header(&mut expected);
-        let mut theirs = state::Writer::default();
-        let model = r.u8()?;
-        theirs.u8(model);
+        let model = match r.u8()? {
+            0 => Model::Bk0010,
+            1 => Model::Bk0011m,
+            _ => return Err("save state is corrupt (model)".into()),
+        };
         let (fdd, ay, covox, printer, serial) =
             (r.bool()?, r.bool()?, r.bool()?, r.bool()?, r.bool()?);
-        theirs.bool(fdd);
-        theirs.bool(ay);
-        theirs.bool(covox);
-        theirs.bool(printer);
-        theirs.bool(serial);
+        // Version 7 didn't record IRQ2 wiring. Assume the standard BK-0010
+        // configuration. A serial transfer's unread bytes can't be recovered.
+        if version == 7 && serial {
+            return Err("save state version 7 omitted pending serial input".into());
+        }
+        let irq2_50hz = version >= 8 && r.bool()?;
+        let fitted = [fdd, ay, covox, printer, serial, irq2_50hz];
         let roms = r.u64()?;
-        theirs.u64(roms);
-        if theirs.bytes != expected.bytes {
-            let name = |m| if m == 0 { "BK-0010" } else { "BK-0011M" };
-            let devices = |fitted: [bool; 5]| {
-                let names = ["floppy", "AY", "Covox", "printer", "serial line"];
+        let other_roms = roms != self.board.mem.rom_checksum();
+        if model != self.model() || fitted != self.state_devices() || other_roms {
+            let name = |m| match m {
+                Model::Bk0010 => "BK-0010",
+                Model::Bk0011m => "BK-0011M",
+            };
+            let devices = |fitted: [bool; 6]| {
+                let names = [
+                    "floppy",
+                    "AY",
+                    "Covox",
+                    "printer",
+                    "serial line",
+                    "50 Hz IRQ2",
+                ];
                 let list: Vec<&str> = names
                     .iter()
                     .zip(fitted)
@@ -531,20 +563,10 @@ impl Machine {
             return Err(format!(
                 "save state is for a {} with {}{}; this machine is a {} with {}",
                 name(model),
-                devices([fdd, ay, covox, printer, serial]),
-                if roms != self.board.mem.rom_checksum() {
-                    " and other ROMs"
-                } else {
-                    ""
-                },
-                name(expected.bytes[0]),
-                devices([
-                    self.config.fdd,
-                    self.config.ay,
-                    self.config.covox,
-                    self.config.printer,
-                    self.config.serial,
-                ]),
+                devices(fitted),
+                if other_roms { " and other ROMs" } else { "" },
+                name(self.model()),
+                devices(self.state_devices()),
             ));
         }
         let mut regs = [0; 8];
@@ -575,6 +597,7 @@ impl Machine {
             return Err("save state is corrupt (frame or tape clock)".into());
         }
 
+        before_restore(self)?;
         self.cpu.set_state(cpu);
         self.board = board;
         self.frame_clock = frame_clock;

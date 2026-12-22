@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use bk::vm1::asm::assemble;
 use bk::{
-    BinFile, Bk0010Rom, Config, DiskImage, Machine, Model, Roms, SCREEN_HEIGHT, SCREEN_WIDTH,
+    BinFile, Bk0010Rom, Break, Config, DiskImage, Machine, Model, Roms, SCREEN_HEIGHT, SCREEN_WIDTH,
 };
 
 fn roms(model: Model, fdd: bool) -> Option<Roms> {
@@ -130,6 +130,96 @@ fn restores_a_program_mid_run() {
     m.load_state(&saved).unwrap();
     assert_eq!(m.peek_word(0o2000).unwrap(), count, "RAM restored");
     assert!(matches!(m.cpu().pc(), 0o1000..=0o1006), "running the loop");
+}
+
+/// Save between two monitor reads. A new session has the whole input file
+/// queued again, while the original session has already read past the save.
+#[test]
+fn restores_remaining_serial_input() {
+    let Some(roms) = roms(Model::Bk0010, false) else {
+        return;
+    };
+    let config = Config {
+        serial: true,
+        ..Default::default()
+    };
+    let mut m = Machine::new(roms.clone(), config);
+    frames(&mut m, 150);
+    let p = assemble("EMT 44\nEMT 44\nDONE: BR DONE", 0o1000).unwrap();
+    m.load_bin(&BinFile {
+        address: 0o1000,
+        data: p.bytes,
+    })
+    .unwrap();
+    m.serial_send(b"AB");
+    m.start_at(0o1000);
+    m.set_breakpoints(&[0o1002]);
+    assert_eq!(m.run_frame(), Some(Break::Breakpoint(0o1002)));
+    m.set_breakpoints(&[]);
+    assert_eq!(m.cpu().r[0], u16::from(b'A'));
+    assert_eq!(m.serial_pending(), 1);
+    let saved = m.save_state();
+    let read_second = |m: &mut Machine| {
+        m.run_frame();
+        assert_eq!(m.cpu().pc(), 0o1004);
+        assert_eq!(m.cpu().r[0], u16::from(b'B'));
+        assert_eq!(m.serial_pending(), 0);
+    };
+    read_second(&mut m);
+    let mut fresh = Machine::new(roms, config);
+    fresh.serial_send(b"AB");
+    for machine in [&mut fresh, &mut m] {
+        machine.load_state(&saved).unwrap();
+        assert_eq!(machine.serial_pending(), 1);
+        read_second(machine);
+    }
+}
+
+#[test]
+fn checks_irq2_wiring_on_restore() {
+    let Some(roms) = roms(Model::Bk0010, false) else {
+        return;
+    };
+    let mut plain = Machine::new(roms.clone(), Config::default());
+    let mut wired = Machine::new(
+        roms,
+        Config {
+            irq2_50hz: true,
+            ..Default::default()
+        },
+    );
+    wired.poke_word(0o100, 0o1000);
+    let on = wired.save_state();
+    let off = plain.save_state();
+    assert!(plain.load_state(&on).unwrap_err().contains("IRQ2"));
+    assert!(wired.load_state(&off).unwrap_err().contains("IRQ2"));
+    assert_eq!(plain.peek_word(0o100), Some(0));
+    assert_eq!(wired.peek_word(0o100), Some(0o1000));
+    wired.load_state(&on).unwrap();
+}
+
+#[test]
+fn reads_version_7_states_without_serial() {
+    for model in [Model::Bk0010, Model::Bk0011m] {
+        let Some(roms) = roms(model, false) else {
+            return;
+        };
+        let mut m = Machine::new(roms, Config::default());
+        frames(&mut m, 5);
+        let saved = m.save_state();
+        // Without a serial line the sole layout change was the IRQ2 flag
+        // after the model and five device flags.
+        let mut old = saved.clone();
+        old[8..10].copy_from_slice(&7u16.to_le_bytes());
+        old.remove(16);
+        frames(&mut m, 2);
+        m.load_state(&old).unwrap();
+        assert!(m.save_state() == saved);
+
+        old[15] = 1; // serial line fitted, missing the queued bytes
+        assert!(m.load_state(&old).unwrap_err().contains("serial input"));
+        assert!(m.save_state() == saved);
+    }
 }
 
 #[test]

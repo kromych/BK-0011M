@@ -91,6 +91,12 @@ impl Serial {
             w.u8(n);
         }
         w.bool(self.ready);
+        // Save in receive order even if the queue wraps. Output already sent
+        // to the host must not be replayed on restore.
+        let (first, second) = self.input.as_slices();
+        w.u32(self.input.len() as u32);
+        w.bytes.extend_from_slice(first);
+        w.bytes.extend_from_slice(second);
     }
 
     pub fn load(&mut self, r: &mut crate::state::Reader) -> crate::state::Result<()> {
@@ -105,6 +111,7 @@ impl Serial {
         self.tx = part()?;
         self.rx = part()?;
         self.ready = r.bool()?;
+        self.input = r.bytes()?.into();
         Ok(())
     }
 }

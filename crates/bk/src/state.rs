@@ -7,7 +7,8 @@
 //! layout changes.
 
 pub const MAGIC: &[u8; 8] = b"BKSTATE\0";
-pub const VERSION: u16 = 7;
+/// Version 8 records the BK-0010's IRQ2 wiring and pending serial input.
+pub const VERSION: u16 = 8;
 
 #[derive(Default)]
 pub struct Writer {

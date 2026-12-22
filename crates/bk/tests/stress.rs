@@ -229,6 +229,10 @@ fn random_code_bk0011m_all_devices() {
     random_code(Model::Bk0011m, config, 60 * scale(), base_seed() ^ 0x11);
 }
 
+// Version 8: a 25-byte header, 24 bytes of CPU state, then the RAM length.
+const RAM_START: usize = 25 + 24 + 4;
+const RAM_END: usize = RAM_START + 128 * 1024;
+
 /// A BK-0011M with every device, a small disk, and the disk ROM busy
 /// trying to boot from it; and its state.
 fn busy_machine() -> Option<(Roms, Config, Vec<u8>)> {
@@ -244,6 +248,7 @@ fn busy_machine() -> Option<(Roms, Config, Vec<u8>)> {
         .unwrap();
     frames(&mut m, 40);
     let state = m.save_state();
+    assert_eq!(&state[RAM_START - 4..RAM_START], &131_072u32.to_le_bytes());
     Some((roms, config, state))
 }
 
@@ -280,12 +285,9 @@ fn damaged_state_fields_sweep() {
     let Some((roms, config, good)) = busy_machine() else {
         return;
     };
-    // Header and CPU, then RAM (4-byte length at 46, 128 KB from 50), then
-    // the small device fields up to the disk image's data, ..., and the
-    // controller's and machine's fields at the end.
-    let ram_end = 50 + 128 * 1024;
-    let offsets: Vec<usize> = (0..50)
-        .chain(ram_end..ram_end + 90)
+    // Header, CPU, RAM length, small device fields and the state footer.
+    let offsets: Vec<usize> = (0..RAM_START)
+        .chain(RAM_END..RAM_END + 90)
         .chain(good.len() - 120..good.len())
         .collect();
     let mut loaded = 0;
@@ -340,8 +342,7 @@ fn damaged_states_at_random() {
     let Some((roms, config, good)) = busy_machine() else {
         return;
     };
-    let ram_end = 50 + 128 * 1024;
-    let fields: Vec<usize> = (0..50).chain(ram_end..good.len()).collect();
+    let fields: Vec<usize> = (0..RAM_START).chain(RAM_END..good.len()).collect();
     let mut accepted = 0;
     let trials = 300 * scale();
     for trial in 0..trials {

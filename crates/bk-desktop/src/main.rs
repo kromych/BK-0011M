@@ -47,6 +47,7 @@ usage: bk [options]
                      is added to FILE as text
   --serial-in FILE   BK-0010: the serial line's far end sends FILE's bytes
                      to the BK (the monitor's EMT 44 and 50 receive them)
+                     With --restore, the saved input queue takes over.
   --serial-out FILE  BK-0010: what the BK sends on the serial line (EMT 42,
                      46) is added to FILE, as raw bytes
   --irq2-50hz        BK-0010: a 50 Hz interrupt on vector 100 once a program
@@ -437,7 +438,10 @@ fn main() {
     machine.set_tape_sound(options.tape_sound);
     machine.set_motor_control(!options.no_motor_control);
     machine.set_tape_invert(options.invert_tape);
-    if let Some(path) = &options.serial_in {
+    // The snapshot already holds the unread bytes of the input file.
+    if options.restore.is_none()
+        && let Some(path) = &options.serial_in
+    {
         match std::fs::read(path) {
             Ok(bytes) => machine.serial_send(&bytes),
             Err(e) => {
