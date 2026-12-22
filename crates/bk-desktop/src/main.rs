@@ -63,6 +63,7 @@ usage: bk [options]
   --state FILE       where Alt+S saves the machine state and Alt+L loads it
                      (default: bk0011m.state or bk0010.state)
   --restore FILE     start from a saved state (same model, ROMs and devices)
+                     Only matching mounted disks keep their write-back paths.
   --save-state FILE  headless: save the machine state when done
   --keys FILE        remap the keyboard from an INI file (default: bk-keys.ini
                      in the current directory, if there is one)
@@ -480,21 +481,18 @@ fn main() {
             }
         }
     }
-    if options.disks.len() > 4 {
+    let mut disks = DiskPaths::default();
+    if options.disks.len() > disks.len() {
         eprintln!("bk: at most 4 disks");
         process::exit(2);
     }
     for (drive, path) in options.disks.iter().enumerate() {
-        let result = std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|data| {
-                let read_only = std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
-                machine.insert_disk(drive, DiskImage::new(data, read_only))
-            });
+        let result = read_disk(path).and_then(|image| machine.insert_disk(drive, image));
         if let Err(e) = result {
             eprintln!("bk: {}: {e}", path.display());
             process::exit(1);
         }
+        disks[drive] = Some(path.clone());
     }
     if let Err(e) = set_up_tape(&mut machine, &options) {
         eprintln!("bk: {e}");
@@ -511,7 +509,7 @@ fn main() {
         process::exit(1);
     }
     if let Some(path) = &options.restore
-        && let Err(e) = load_state(&mut machine, path)
+        && let Err(e) = load_state(&mut machine, path, &mut disks)
     {
         eprintln!("bk: {e}");
         process::exit(1);
@@ -529,7 +527,6 @@ fn main() {
             Model::Bk0011m => "bk0011m.state",
         })
     });
-    let mut disks = options.disks.clone();
     let result = if headless {
         run_headless(&mut machine, &options)
     } else {
@@ -549,10 +546,18 @@ fn main() {
             options.debug,
             panel,
         )
-    }
-    .and_then(|()| save_recording(&mut machine, options.record.as_deref()))
-    .and_then(|()| save_disks(&mut machine, &disks));
-    if let Err(e) = result {
+    };
+    // A failed run may have recorded part of a tape, even within one frame.
+    // Keep those samples but never replace a tape with an empty failed take.
+    let recording = machine
+        .take_recording()
+        .filter(|t| result.is_ok() || t.len_seconds() > 0.0);
+    if let Err(e) = combine([
+        result,
+        Outputs::of(&options).write(&mut machine),
+        save_recording(recording, options.record.as_deref()),
+        save_disks(&machine, &disks),
+    ]) {
         eprintln!("bk: {e}");
         process::exit(1);
     }
@@ -586,31 +591,66 @@ fn save_state(machine: &Machine, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_state(machine: &mut Machine, path: &Path) -> Result<(), String> {
+/// Host files are associated with individual disks. A snapshot can replace
+/// any subset of drives, leaving gaps in the write-back paths.
+type DiskPaths = [Option<PathBuf>; 4];
+
+fn read_disk(path: &Path) -> Result<DiskImage, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let read_only = std::fs::metadata(path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .readonly();
+    Ok(DiskImage::new(data, read_only))
+}
+
+fn load_state(machine: &mut Machine, path: &Path, disks: &mut DiskPaths) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     machine
-        .load_state(&bytes)
+        .load_state_with(&bytes, |outgoing| save_disks(outgoing, disks))
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    // A state contains both the disk data and the dirty flag. Never write
+    // those bytes to a different image just because it occupied this drive.
+    for (drive, (slot, image)) in disks.iter_mut().zip(machine.disk_images()).enumerate() {
+        let Some(file) = slot else { continue };
+        let matches = image.is_some_and(|image| {
+            read_disk(file)
+                .is_ok_and(|host| host.read_only == image.read_only && host.data == image.data)
+        });
+        if !matches {
+            eprintln!(
+                "bk: drive {drive} does not match {}. Changes will only be kept in save states.",
+                file.display()
+            );
+            *slot = None;
+        }
+    }
     eprintln!("loaded the state from {}", path.display());
     Ok(())
 }
 
 /// Write back disk images the BK changed.
-fn save_disks(machine: &mut Machine, paths: &[PathBuf]) -> Result<(), String> {
-    for (drive, path) in paths.iter().enumerate() {
-        if let Some(image) = machine.disk(drive)
-            && image.dirty
-            && !image.read_only
-        {
-            std::fs::write(path, &image.data).map_err(|e| format!("{}: {e}", path.display()))?;
-            eprintln!("saved changes to {}", path.display());
+fn save_disks(machine: &Machine, paths: &[Option<PathBuf>]) -> Result<(), String> {
+    if paths.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let mut results = Vec::new();
+    for (path, image) in paths.iter().zip(machine.disk_images()) {
+        let (Some(path), Some(image)) = (path, image) else {
+            continue;
+        };
+        if image.dirty && !image.read_only {
+            match std::fs::write(path, &image.data) {
+                Ok(()) => eprintln!("saved changes to {}", path.display()),
+                Err(e) => results.push(Err(format!("{}: {e}", path.display()))),
+            }
         }
     }
-    Ok(())
+    combine(results)
 }
 
-fn save_recording(machine: &mut Machine, path: Option<&Path>) -> Result<(), String> {
-    let (Some(path), Some(tape)) = (path, machine.take_recording()) else {
+fn save_recording(tape: Option<TapeSignal>, path: Option<&Path>) -> Result<(), String> {
+    let (Some(path), Some(tape)) = (path, tape) else {
         return Ok(());
     };
     std::fs::write(path, tape.to_wav().to_bytes())
@@ -1068,7 +1108,7 @@ fn gamepad_lines(gilrs: &mut gilrs::Gilrs) -> u8 {
 /// Alt+O: choose a file in a dialog and use it by its type: a program is
 /// loaded and started, a recording goes in the tape recorder, a disk image
 /// in drive 0 (the one there written back first), a state is restored.
-fn open_file(machine: &mut Machine, disks: &mut Vec<PathBuf>) -> Result<(), String> {
+fn open_file(machine: &mut Machine, disks: &mut DiskPaths) -> Result<(), String> {
     let Some(path) = rfd::FileDialog::new()
         .add_filter(
             "BK files",
@@ -1089,7 +1129,7 @@ fn read_recording(path: &Path) -> Result<Wav, String> {
 }
 
 /// Use a file by its type, as [`open_file`] does.
-fn open_path(machine: &mut Machine, path: &Path, disks: &mut Vec<PathBuf>) -> Result<(), String> {
+fn open_path(machine: &mut Machine, path: &Path, disks: &mut DiskPaths) -> Result<(), String> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -1120,19 +1160,14 @@ fn open_path(machine: &mut Machine, path: &Path, disks: &mut Vec<PathBuf>) -> Re
             eprintln!("tape {shown} in the recorder");
         }
         "dsk" | "img" | "bkd" => {
-            let data = read()?;
-            let read_only = std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
-            // Write back the disk being replaced, as on exit.
-            save_disks(machine, &disks[..disks.len().min(1)])?;
-            machine.insert_disk(0, DiskImage::new(data, read_only))?;
-            if disks.is_empty() {
-                disks.push(path.to_path_buf());
-            } else {
-                disks[0] = path.to_path_buf();
-            }
+            // The new path may refer to the very same disk.
+            save_disks(machine, &disks[..1])?;
+            let image = read_disk(path).map_err(|e| format!("{shown}: {e}"))?;
+            machine.insert_disk(0, image)?;
+            disks[0] = Some(path.to_path_buf());
             eprintln!("disk {shown} in drive 0");
         }
-        "state" => load_state(machine, path)?,
+        "state" => load_state(machine, path, disks)?,
         _ => {
             return Err(format!(
                 "{shown}: not a .bin, .wav, disk image or .state file"
@@ -1282,7 +1317,7 @@ struct PanelSetup<'a> {
     label: &'static str,
     keymap: keys::Keymap,
     /// The image file of each drive's disk, to write changes back to.
-    disks: &'a mut Vec<PathBuf>,
+    disks: &'a mut DiskPaths,
     /// The debugger's symbols.
     symbols: String,
     /// Where the printer's and serial line's output goes.
@@ -1332,6 +1367,100 @@ mod tests {
 
     fn here(path: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)
+    }
+
+    fn disk_machine() -> Machine {
+        // These tests only exercise mounting and snapshots, without booting.
+        Machine::new(
+            Roms::Bk0010 {
+                blocks: [const { None }; 4],
+            },
+            Config {
+                fdd: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn dirty_disk(byte: u8) -> DiskImage {
+        let mut image = DiskImage::new(vec![byte; bk::IMAGE_BYTES], false);
+        image.dirty = true;
+        image
+    }
+
+    #[test]
+    fn restore_keeps_only_matching_disk_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (a, b, state) = (dir.join("a.dsk"), dir.join("b.dsk"), dir.join("s.state"));
+        let mut m = disk_machine();
+        m.insert_disk(0, dirty_disk(1)).unwrap();
+        m.insert_disk(1, dirty_disk(2)).unwrap();
+        m.insert_disk(2, DiskImage::new(vec![5; bk::IMAGE_BYTES], true))
+            .unwrap();
+        save_state(&m, &state).unwrap();
+
+        // Drive 0 has unsaved edits, 1 matches, 2 differs only in write protection.
+        let c = dir.join("c.dsk");
+        let mut paths = [Some(a.clone()), Some(b.clone()), Some(c.clone()), None];
+        m.insert_disk(0, dirty_disk(3)).unwrap();
+        m.insert_disk(2, dirty_disk(5)).unwrap();
+        // A rejected state must not commit a pending disk write.
+        let bad = dir.join("bad.state");
+        let mut truncated = std::fs::read(&state).unwrap();
+        truncated.pop();
+        std::fs::write(&bad, truncated).unwrap();
+        assert!(open_path(&mut m, &bad, &mut paths).is_err());
+        assert!(!a.exists() && !b.exists() && !c.exists());
+        assert_eq!(paths[0].as_ref(), Some(&a));
+        open_path(&mut m, &state, &mut paths).unwrap();
+        assert_eq!(paths, [None, Some(b.clone()), None, None]);
+        assert_eq!(m.disk(0).unwrap().data[0], 1);
+        m.insert_disk(1, dirty_disk(4)).unwrap();
+        save_disks(&m, &paths).unwrap();
+        assert!(std::fs::read(a).unwrap().iter().all(|&x| x == 3));
+        assert!(std::fs::read(b).unwrap().iter().all(|&x| x == 4));
+    }
+
+    #[test]
+    fn failed_disk_save_keeps_mounts_and_still_saves_later_drives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut m = disk_machine();
+        let state = dir.join("empty.state");
+        save_state(&m, &state).unwrap();
+        m.insert_disk(0, dirty_disk(1)).unwrap();
+        m.insert_disk(1, dirty_disk(2)).unwrap();
+        let b = dir.join("b.dsk");
+        let mut paths = [Some(dir.join("missing/a.dsk")), Some(b.clone()), None, None];
+        let before = paths.clone();
+        assert!(
+            load_state(&mut m, &state, &mut paths)
+                .unwrap_err()
+                .contains("a.dsk")
+        );
+        assert_eq!(paths, before);
+        assert_eq!(m.disk(0).unwrap().data[0], 1);
+        assert_eq!(std::fs::read(b).unwrap()[0], 2);
+    }
+
+    #[test]
+    fn reopening_a_disk_reads_the_changes_just_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("work.dsk");
+        std::fs::write(&path, vec![0; bk::IMAGE_BYTES]).unwrap();
+        let mut paths = [Some(path.clone()), None, None, None];
+        let mut m = disk_machine();
+        m.insert_disk(0, dirty_disk(1)).unwrap();
+        open_path(&mut m, &path, &mut paths).unwrap();
+        let mut disk = m.eject_disk(0).unwrap();
+        assert_eq!(disk.data[0], 1);
+        disk.data[1] = 2;
+        disk.dirty = true;
+        m.insert_disk(0, disk).unwrap();
+        save_disks(&m, &paths).unwrap();
+        assert_eq!(&std::fs::read(path).unwrap()[..2], &[1, 2]);
     }
 
     /// An MP3 tape (stereo, 128 kbit/s, the right channel 2 samples late)
@@ -1389,7 +1518,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut disks = Vec::new();
+        let mut disks = DiskPaths::default();
 
         let bin = BinFile {
             address: 0o1000,
@@ -1411,7 +1540,11 @@ mod tests {
         std::fs::write(dir.join("d.dsk"), vec![0; bk::IMAGE_BYTES]).unwrap();
         open_path(&mut m, &dir.join("d.dsk"), &mut disks).unwrap();
         assert!(m.disk(0).is_some());
-        assert_eq!(disks, [dir.join("d.dsk")], "remembered for writing back");
+        assert_eq!(
+            disks[0],
+            Some(dir.join("d.dsk")),
+            "remembered for writing back"
+        );
 
         std::fs::write(dir.join("s.state"), m.save_state()).unwrap();
         m.start_at(0o2000);

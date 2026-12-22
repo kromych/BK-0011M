@@ -374,8 +374,9 @@ bk --bk0010 --disk game.dsk       # a BK-0010.01 with the controller
 
 Disk images are raw 800 KB images (80 tracks, 2 sides, 10 sectors of 512
 bytes, as `.img`, `.bkd` or `.dsk`). `--disk` can be given up to four times
-for drives 0 to 3. Changes the BK makes are written back to the image file
-when you quit, unless the file is read-only.
+for drives 0 to 3. The emulator saves changes to writable disk images
+when you quit and before replacing a disk. It tries each drive even if
+another output fails. See [Save states](#save-states) for restored disks.
 
 On the **BK-0011M** the floppy ROM boots at power-on from the first of
 drives 0 to 3 whose disk has a boot sector (its first word must be 000240,
@@ -396,11 +397,22 @@ it back. The file is `bk0011m.state` or `bk0010.state` in the current
 directory unless `--state FILE` names another. `--restore FILE` starts the
 emulator from a state.
 
-A state loads only into the same configuration: the same model, the same
-ROMs, and the same devices (`--fdd`, `--ay`, `--covox`, `--printer`).
-Otherwise the emulator says what differs and leaves the machine alone.
-ROMs, tape files and the fast-tape directory aren't part of a state; the
-position of an inserted tape is.
+Use the same model, ROMs and devices (`--fdd`, `--ay`, `--covox`, `--printer`,
+the serial line and, on the BK-0010, `--irq2-50hz`). A mismatch leaves the
+machine alone. The state includes the position of an inserted tape. Supply
+the ROMs, tape files and fast-tape directory separately.
+
+Before restoring, the emulator saves changes to the currently mounted
+disk files. If a write fails, the current session stays open in the window.
+For each drive, the restored disk stays linked to the host file only if
+the contents and write protection match. The terminal reports any file
+it detaches. Use Alt+S or `--save-state` to keep changes to a detached disk.
+
+Version 8 states include the unread serial input. On restore, `--serial-in`
+enables the serial line and the saved queue supplies the bytes. Version 7
+states omitted the queue and the IRQ2 setting. The emulator accepts those
+states without a serial line and assumes the standard BK-0010 wiring
+(`--irq2-50hz` off).
 
 ## The debugger
 

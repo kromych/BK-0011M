@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 use crate::hostkey::Key;
-use crate::{Outputs, Pacer, PanelSetup, console, keys, panel, sound};
+use crate::{DiskPaths, Outputs, Pacer, PanelSetup, console, keys, panel, sound};
 
 /// The picture in its own units, as screenshots have it: the screen 1024 x
 /// 768 (4:3), the panel 1024 x 384 under it.
@@ -174,7 +174,7 @@ struct App<'a> {
     fdd: bool,
     label: &'static str,
     keymap: keys::Keymap,
-    disks: &'a mut Vec<PathBuf>,
+    disks: &'a mut DiskPaths,
     outputs: Outputs,
     sound: Option<sound::Sound>,
     no_sound: bool,
@@ -354,7 +354,7 @@ impl App<'_> {
             if host {
                 let result = match key {
                     Key::S => crate::save_state(machine, self.state_file),
-                    Key::L => crate::load_state(machine, self.state_file),
+                    Key::L => crate::load_state(machine, self.state_file, self.disks),
                     Key::D => {
                         self.console.enter(machine);
                         Ok(())

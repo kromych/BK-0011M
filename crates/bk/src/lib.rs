@@ -683,6 +683,13 @@ impl Machine {
         self.board.fdc.as_mut()?.image(drive)
     }
 
+    /// Copies of all mounted images, including any track still in the
+    /// controller, without flushing the live controller during a restore.
+    pub fn disk_images(&self) -> [Option<DiskImage>; 4] {
+        let mut fdc = self.board.fdc.clone();
+        std::array::from_fn(|drive| fdc.as_mut()?.eject(drive))
+    }
+
     /// Start or stop logging floppy controller register traffic; returns
     /// what was logged so far.
     pub fn trace_disk(&mut self, on: bool) -> Vec<String> {

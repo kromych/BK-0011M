@@ -205,7 +205,7 @@ can, for scripts and tests.
 | States, keys and debugging | |
 |---|---|
 | `--state FILE` | where Alt+S saves the state and Alt+L loads it |
-| `--restore FILE` | start from a saved state |
+| `--restore FILE` | start from a [saved state](docs/emulator.md#save-states). A restored disk writes back only to a matching mounted image |
 | `--keys FILE` | remap the keyboard from an INI file (default `bk-keys.ini`, if there is one) |
 | `--write-keys FILE` | write the key map in use as an INI file, and exit |
 | `--debug` | start stopped in the debugger (`h` for help); headless, it reads commands from stdin |
