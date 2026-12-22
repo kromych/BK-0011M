@@ -128,6 +128,28 @@ fn breakpoints_steps_and_step_over() {
 }
 
 #[test]
+fn conditional_breakpoints_count_only_completed_frames() {
+    let roms = Roms::Bk0010 {
+        blocks: [const { None }; 4],
+    };
+    let mut m = Machine::new(roms, Config::default());
+    let mut d = Debugger::new();
+    // INC R0 / BR 1000. Both instructions have breakpoints, so the
+    // instruction that ends the frame is always a skipped breakpoint.
+    cmd(&mut d, &mut m, "e 1000 5200 776");
+    cmd(&mut d, &mut m, "pc 1000");
+    cmd(&mut d, &mut m, "b 1000 r0=10000");
+    cmd(&mut d, &mut m, "b 1002 r1=1");
+    assert_eq!(d.command(&mut m, "c").1, Action::Run);
+    assert!(d.run(&mut m, 1).is_none());
+    assert_eq!(m.frames(), 1);
+    let out = d.run(&mut m, 4).expect("conditional breakpoint");
+    assert!(out.starts_with("breakpoint at 001000"), "{out}");
+    assert_eq!(m.cpu().r[0], 0o10000);
+    assert!(m.frames() < 5);
+}
+
+#[test]
 fn watchpoints_memory_and_registers() {
     let Some((mut m, mut d, s)) = setup() else {
         return;

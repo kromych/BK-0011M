@@ -497,24 +497,25 @@ impl App<'_> {
                 if !more {
                     break;
                 }
-                self.pacer.ran();
-                ran += 1;
-                let stop = machine.run_frame();
-                self.typist.tick(machine);
+                let frame = machine.frames();
+                self.console.run_frame(machine);
+                if machine.frames() != frame {
+                    self.pacer.ran();
+                    ran += 1;
+                    self.typist.tick(machine);
+                }
                 let audio = machine.take_audio();
                 if let Some(s) = &self.sound
                     && !fast
                 {
                     s.push(&audio);
                 }
-                if let Some(why) = stop
-                    && self.console.on_break(machine, why)
-                {
-                    break;
-                }
-                self.console.flush_trace(machine);
                 if let Err(e) = self.outputs.write(machine) {
                     eprintln!("bk: {e}");
+                }
+                if self.console.stopped {
+                    self.redraw = true;
+                    break;
                 }
             }
             if let Some(s) = &self.sound

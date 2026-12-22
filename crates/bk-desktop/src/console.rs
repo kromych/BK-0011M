@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use bk::debugger::Action;
-use bk::{Break, Debugger, Machine};
+use bk::{Debugger, Machine};
 
 /// Frames a headless `c` may run before giving up (one minute).
 const HEADLESS_RUN_FRAMES: u32 = 3000;
@@ -81,31 +81,19 @@ impl Console {
         }
     }
 
-    /// The running machine hit a breakpoint or watchpoint.
-    /// The running machine hit a breakpoint or watchpoint. Returns false
-    /// if it was a breakpoint whose condition doesn't hold (the machine has
-    /// been stepped past it and should keep running).
-    pub fn on_break(&mut self, m: &mut Machine, why: Break) -> bool {
-        let Some(text) = self.debugger.stopped(m, why) else {
-            return false;
-        };
-        println!();
-        print!("{text}");
-        self.stopped = true;
-        prompt();
-        true
+    /// Run to the end of the frame or a breakpoint or watchpoint.
+    pub fn run_frame(&mut self, m: &mut Machine) {
+        if let Some(text) = self.debugger.run(m, 1) {
+            println!();
+            print!("{text}");
+            self.stopped = true;
+            prompt();
+        }
     }
 
     /// Add symbols (see [`bk::Debugger::load_symbols`]).
     pub fn load_symbols(&mut self, text: &str) -> usize {
         self.debugger.load_symbols(text)
-    }
-
-    /// While tracing, write out what ran.
-    pub fn flush_trace(&mut self, m: &mut Machine) {
-        if self.debugger.tracing() {
-            self.debugger.flush_trace(m);
-        }
     }
 
     /// Headless: read commands from stdin until it ends. `c` and `n` run

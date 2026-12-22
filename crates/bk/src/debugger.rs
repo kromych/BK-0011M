@@ -712,14 +712,19 @@ impl Debugger {
         Some(out + &self.status(m))
     }
 
-    /// Run until a break, at most `max_frames` frames: for scripts and
-    /// tests. Returns the text to show, or `None` if nothing stopped it.
+    /// Run until a break or `max_frames` completed frames. Returns the
+    /// text to show, or `None` if nothing stopped it.
     pub fn run(&mut self, m: &mut Machine, max_frames: u32) -> Option<String> {
         for _ in 0..max_frames {
-            if let Some(b) = m.run_frame()
-                && let Some(text) = self.stopped(m, b)
-            {
-                return Some(text);
+            // A false condition interrupts run_frame. Stepping past it in
+            // stopped can itself finish the frame.
+            let frame = m.frames();
+            while m.frames() == frame {
+                if let Some(b) = m.run_frame()
+                    && let Some(text) = self.stopped(m, b)
+                {
+                    return Some(text);
+                }
             }
             self.flush_trace(m);
         }
