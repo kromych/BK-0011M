@@ -8,7 +8,9 @@
 //! - Fast tape: the machine intercepts the ROM's tape routine and reads or
 //!   writes `.bin` files in a [`TapeFiles`] store instead (see `lib.rs`).
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use crate::audio::Wav;
 use crate::bin::BinFile;
@@ -142,6 +144,38 @@ fn file_key(name: &str) -> String {
         .to_lowercase()
 }
 
+/// Stage the entire save beside its destination. A failed write or flush
+/// leaves the previous program in place.
+fn save_bin(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::Builder::new().make_in(dir, |p| File::create_new(p))?;
+    let replace = match path.symlink_metadata() {
+        Ok(meta) => {
+            // A rename alone could replace a read-only file or a symlink.
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "expected a writable regular file",
+                ));
+            }
+            // Check actual write access without truncating the old file.
+            File::options().write(true).open(path)?;
+            temp.as_file().set_permissions(meta.permissions())?;
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    if replace {
+        temp.persist(path)?;
+    } else {
+        temp.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
 impl TapeFiles for DirFiles {
     fn read(&mut self, name: &str) -> Option<BinFile> {
         let key = file_key(name);
@@ -160,7 +194,8 @@ impl TapeFiles for DirFiles {
     fn write(&mut self, name: &str, file: &BinFile) -> Result<(), String> {
         let name: String = name.chars().filter(|c| *c != ' ').collect();
         let path = self.dir.join(format!("{name}.bin"));
-        std::fs::write(&path, file.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+        save_bin(&path, |out| out.write_all(&file.to_bytes()))
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -240,6 +275,56 @@ mod tests {
         assert_eq!(files.read("XONIX"), Some(file));
         assert_eq!(files.read("OTHER"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn partial_save_leaves_previous_program_and_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("GAME.bin");
+        std::fs::write(&path, b"previous program").unwrap();
+        let err = save_bin(&path, |out| {
+            out.write_all(b"part")?;
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous program");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn fast_tape_replaces_only_writable_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("GAME.bin");
+        let mut files = DirFiles {
+            dir: dir.path().to_owned(),
+        };
+        let game = BinFile {
+            address: 0o1000,
+            data: vec![1, 2],
+        };
+        std::fs::write(&path, b"old").unwrap();
+        files.write("GAME", &game).unwrap();
+        assert_eq!(files.read("GAME").unwrap(), game);
+
+        let original = path.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert!(files.write("GAME", &game).is_err());
+        std::fs::set_permissions(&path, original).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("LINK.bin");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(files.write("LINK", &game).is_err());
+            assert!(link.is_symlink());
+        }
+        let folder = dir.path().join("FOLDER.bin");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(files.write("FOLDER", &game).is_err());
+        assert!(folder.is_dir());
     }
 
     #[test]

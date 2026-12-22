@@ -296,8 +296,12 @@ multi-part games find their parts:
 bk --bk0010 --load software/DIGTIT_1.6.BIN     # loads DIGGER_1.6.BIN itself
 ```
 
-Saving works the same way: a program that writes a file named `GAME` creates
-`DIR/GAME.bin`.
+Saving a file named `GAME` creates `DIR/GAME.bin`. The emulator writes a
+temporary file in `DIR` before replacing an existing program. This needs
+write access to the directory and to the file. Use regular files for saves.
+The emulator refuses to replace symbolic links. If a save fails, the BK
+receives an interrupted transfer (error 4). The emulator reports the failure
+in the terminal, and a headless run exits with an error.
 
 ### Real tapes (`.wav`, `.mp3`, gzipped too)
 
@@ -349,9 +353,10 @@ for a real BK or for `--tape`. The name on the tape is the file name (up to
 
 `--wav2bin` reads every file on a recording through the BK-0010 monitor ROM
 itself, in an emulated BK-0010, so it decodes exactly as a real machine
-would, and writes each to `DIR/NAME.bin` (the name without its spaces; a
-second copy of the same name, which tapes often carry, becomes
-`NAME~2.bin`). It reports each file's name, address and
+would, and writes each to `DIR/NAME.bin` with spaces removed from the name.
+If the file already exists, including a copy just read from this tape,
+the emulator tries `NAME~2.bin`, `NAME~3.bin` and so on until it finds an
+unused name. It reports each file's name, address and
 length, and whether the ROM accepted the checksum; a file that failed is
 still written, as the ROM read it. A file it can't read whole (the
 recording ends inside it, the ROM stops reading it, or its header claims

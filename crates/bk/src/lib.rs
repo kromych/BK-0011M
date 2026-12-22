@@ -126,6 +126,8 @@ pub struct Machine {
     cpu_hz: u32,
     audio: Audio,
     files: Option<Box<dyn TapeFiles>>,
+    /// A host write failure still to report, independent of guest state.
+    tape_error: Option<String>,
     /// Entry of the ROM's tape routine, where fast tape steps in.
     tape_hook: Option<u16>,
     /// Mix the tape being played into the sound, as the cassette
@@ -142,6 +144,7 @@ impl Machine {
             cpu_hz: hz,
             audio: Audio::new(hz, AUDIO_RATE),
             files: None,
+            tape_error: None,
             tape_hook: None,
             tape_sound: false,
             frame_cycles,
@@ -436,6 +439,12 @@ impl Machine {
     /// from the tape.
     pub fn set_tape_files(&mut self, files: Option<Box<dyn TapeFiles>>) {
         self.files = files;
+    }
+
+    /// Take the first fast-tape write failure since the previous call.
+    /// The guest receives a failure result for every unsuccessful save.
+    pub fn take_tape_error(&mut self) -> Option<String> {
+        self.tape_error.take()
     }
 
     /// The whole machine state (CPU, RAM, devices, disks in the drives), to
@@ -792,6 +801,21 @@ impl Machine {
             .collect()
     }
 
+    /// Both ROMs use result 4 for an interrupted transfer (STOP on the
+    /// BK-0010, STOP or a bus error on the BK-0011M). A host write failure
+    /// must abort the save instead of falling through to the tape signal.
+    fn fast_tape_write(&mut self, name: &str, address: u16, data: Vec<u8>) -> u8 {
+        let files = self.files.as_mut().expect("fast tape has a file store");
+        match files.write(name, &BinFile { address, data }) {
+            Ok(()) => 0,
+            Err(e) => {
+                self.tape_error
+                    .get_or_insert_with(|| format!("fast tape could not save {name:?}: {e}"));
+                4
+            }
+        }
+    }
+
     /// Return from the tape routine to its caller (RTS PC).
     fn return_from_routine(&mut self) {
         let sp = self.cpu.r[6];
@@ -844,18 +868,7 @@ impl Machine {
             2 => {
                 let addr = self.mem_word(block + 2);
                 let data = self.copy_out(addr, self.mem_word(block + 4));
-                let file = BinFile {
-                    address: addr,
-                    data,
-                };
-                if self
-                    .files
-                    .as_mut()
-                    .is_none_or(|f| f.write(&name, &file).is_err())
-                {
-                    return false;
-                }
-                0
+                self.fast_tape_write(&name, addr, data)
             }
             _ => return false,
         };
@@ -915,18 +928,7 @@ impl Machine {
                 self.board.mem.paging = transfer;
                 let data = self.copy_out(addr, len);
                 self.board.mem.paging = saved;
-                let file = BinFile {
-                    address: addr,
-                    data,
-                };
-                if self
-                    .files
-                    .as_mut()
-                    .is_none_or(|f| f.write(&name, &file).is_err())
-                {
-                    return false;
-                }
-                0
+                self.fast_tape_write(&name, addr, data)
             }
             _ => return false,
         };

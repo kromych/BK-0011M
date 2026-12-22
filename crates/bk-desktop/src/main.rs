@@ -9,7 +9,7 @@ mod panel;
 mod sound;
 mod window;
 
-use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -75,7 +75,7 @@ usage: bk [options]
                      name, without .bin, up to 16 characters)
   --wav2bin FILE DIR read every file on a tape recording (.wav or .mp3)
                      through the BK-0010 monitor ROM, write each to
-                     DIR/NAME.bin, and exit
+                     DIR/NAME.bin, numbering collisions, and exit
   --symbols FILE     names for the debugger (NAME = ADDR lines, as the
                      assembler writes with a 4th argument); the ROMs' names
                      come from ./annotations if it is there. Repeatable
@@ -287,6 +287,16 @@ fn report(result: Result<(), String>) -> i32 {
     }
 }
 
+/// Attempt every independent output, even if an earlier one failed.
+fn combine(results: impl IntoIterator<Item = Result<(), String>>) -> Result<(), String> {
+    let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\nbk: "))
+    }
+}
+
 /// `--bin2wav`: a `.bin` file as a tape recording.
 fn bin2wav(from: &Path, to: &Path, name: Option<&str>) -> Result<(), String> {
     let bytes = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
@@ -318,8 +328,6 @@ fn wav2bin(roms_dir: &Path, from: &Path, dir: &Path) -> Result<(), String> {
         return Err(format!("{}: no files found", from.display()));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // Tapes often carry a file twice; number the copies.
-    let mut seen: HashMap<String, usize> = HashMap::new();
     for f in &files {
         // A file name the host accepts: no spaces, no path separators.
         let safe: String = f
@@ -339,16 +347,9 @@ fn wav2bin(roms_dir: &Path, from: &Path, dir: &Path) -> Result<(), String> {
         } else {
             safe
         };
-        let copy = seen.entry(safe.clone()).or_insert(0);
-        *copy += 1;
-        let copy = match *copy {
-            1 => String::new(),
-            n => format!("~{n}"),
-        };
         // A file the recording ends inside is written as far as it was read.
         let part = if f.complete { "" } else { "-part" };
-        let path = dir.join(format!("{safe}{copy}{part}.bin"));
-        std::fs::write(&path, f.file.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        let path = write_tape_file(dir, &safe, part, &f.file.to_bytes())?;
         let state = if !f.complete {
             format!(
                 " — {}: {} of its {} bytes read",
@@ -370,6 +371,35 @@ fn wav2bin(roms_dir: &Path, from: &Path, dir: &Path) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Number duplicate names at creation time. A tape may itself contain
+/// names like GAME~2, and the directory may already contain earlier saves.
+fn write_tape_file(dir: &Path, name: &str, part: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let mut copy = 1;
+    loop {
+        let suffix = if copy == 1 {
+            String::new()
+        } else {
+            format!("~{copy}")
+        };
+        let path = dir.join(format!("{name}{suffix}{part}.bin"));
+        let mut file = match std::fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                copy += 1;
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if let Err(e) = file.write_all(bytes) {
+            // Don't leave a truncated copy ahead of a successful retry.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        return Ok(path);
+    }
 }
 
 /// The key map: from `--keys FILE`, else from `bk-keys.ini` if it exists,
@@ -821,7 +851,6 @@ impl Recorder {
     }
 
     fn frame(&mut self, machine: &mut Machine) -> Result<(), String> {
-        use std::io::Write as _;
         let rgb: Vec<u8> = picture(machine, self.panel)
             .iter()
             .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
@@ -1195,26 +1224,26 @@ impl Outputs {
         }
     }
 
-    /// Add what has come out since the last call to the files.
+    /// Report fast-tape errors and drain each output independently.
     fn write(&self, machine: &mut Machine) -> Result<(), String> {
+        let tape = machine.take_tape_error().map_or(Ok(()), Err);
         let printed = machine.take_printed();
-        if let Some(path) = &self.printer
-            && !printed.is_empty()
-        {
-            append(path, printer_text(&printed).as_bytes())?;
-        }
         let sent = machine.take_serial();
-        if let Some(path) = &self.serial
-            && !sent.is_empty()
-        {
-            append(path, &sent)?;
+        if printed.is_empty() && sent.is_empty() {
+            return tape;
         }
-        Ok(())
+        combine([
+            tape,
+            append(self.printer.as_deref(), printer_text(&printed).as_bytes()),
+            append(self.serial.as_deref(), &sent),
+        ])
     }
 }
 
-fn append(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
+fn append(path: Option<&Path>, bytes: &[u8]) -> Result<(), String> {
+    let Some(path) = path.filter(|_| !bytes.is_empty()) else {
+        return Ok(());
+    };
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)

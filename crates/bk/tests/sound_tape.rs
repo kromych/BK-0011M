@@ -189,6 +189,8 @@ fn bk0010_fast_tape() {
     );
     assert_eq!(m.peek_word(p.symbol("RINFO").unwrap()), Some(0o2000));
     assert_eq!(m.peek_word(p.symbol("RINFO").unwrap() + 2), Some(4));
+    assert_eq!(m.peek_word(p.symbol("WBLK").unwrap()), Some(2));
+    assert_eq!(m.take_tape_error(), None);
 }
 
 /// Fast tape on the BK-0011M: .BMB10 (JSR PC,@140242, which calls through
@@ -240,6 +242,72 @@ fn bk0011m_fast_tape() {
     assert_eq!(m.cpu().r[4] & 1, 0, "C clear after a good read");
     // A missing file falls through to the ROM, which waits for the tape.
     assert!(m.tape_motor_on() || m.cpu().pc() != p.symbol("DONE").unwrap());
+    assert_eq!(m.take_tape_error(), None);
+}
+
+#[test]
+fn fast_tape_write_errors_reach_guest_and_host() {
+    struct FailingStore(usize);
+
+    impl bk::TapeFiles for FailingStore {
+        fn read(&mut self, _: &str) -> Option<BinFile> {
+            None
+        }
+
+        fn write(&mut self, name: &str, _: &BinFile) -> Result<(), String> {
+            assert_eq!(name, "SAVE");
+            self.0 += 1;
+            Err(format!("disk full on write {}", self.0))
+        }
+    }
+
+    for model in [Model::Bk0010, Model::Bk0011m] {
+        let src = match model {
+            Model::Bk0010 => {
+                "MOV #BLOCK, R1
+                 EMT 36
+                 MOVB 1(R1), R3
+          DONE:  BR DONE
+          BLOCK: .BYTE 2, 377
+                 .WORD 2000, 4
+                 .ASCII /SAVE            /"
+            }
+            Model::Bk0011m => {
+                "MOV #BLOCK, R0
+                 CLC
+                 JSR PC, @140242
+                 MFPS R4
+                 MOVB @#52, R3
+          DONE:  BR DONE
+          BLOCK: .WORD 0, 2000, 4
+                 .ASCII /SAVE            /
+                 .BYTE 377, 377"
+            }
+        };
+        let Some((mut m, p)) = run_program(model, src) else {
+            return;
+        };
+        m.set_tape_files(Some(Box::new(FailingStore(0))));
+        // Leave the first failure pending until after a second failed save.
+        for expected in [None, Some(1), Some(3)] {
+            m.start_at(p.origin);
+            frames(&mut m, 5);
+            assert_eq!(m.cpu().pc(), p.symbol("DONE").unwrap(), "{model:?}");
+            assert_eq!(m.cpu().r[3], 4, "{model:?}: transfer aborted");
+            if model == Model::Bk0011m {
+                assert_ne!(m.cpu().r[4] & 1, 0, "BOS sets carry on error");
+            }
+            if let Some(first) = expected {
+                let error = m.take_tape_error().unwrap();
+                assert!(error.contains("SAVE"), "{error}");
+                assert!(
+                    error.contains(&format!("disk full on write {first}")),
+                    "{error}"
+                );
+                assert_eq!(m.take_tape_error(), None);
+            }
+        }
+    }
 }
 
 /// A real cassette: the first 50 seconds of a commercial BK-0010.01 game
