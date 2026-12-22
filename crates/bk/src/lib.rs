@@ -739,13 +739,9 @@ impl Machine {
         }
     }
 
-    fn set_mem_byte(&mut self, addr: u16, b: u8) -> bool {
-        match self.board.mem.translate(addr) {
-            Region::Ram(o) => {
-                self.board.mem.ram[o] = b;
-                true
-            }
-            _ => false,
+    fn set_mem_byte(&mut self, addr: u16, b: u8) {
+        if let Region::Ram(o) = self.board.mem.translate(addr) {
+            self.board.mem.ram[o] = b;
         }
     }
 
@@ -775,11 +771,19 @@ impl Machine {
         }
     }
 
-    /// Copy `data` to `addr`; false if any byte would miss RAM.
-    fn copy_in(&mut self, addr: u16, data: &[u8]) -> bool {
-        data.iter()
-            .enumerate()
-            .all(|(i, &b)| self.set_mem_byte(addr.wrapping_add(i as u16), b))
+    /// Check the whole destination before changing RAM. On failure return
+    /// the first address outside RAM. The mapping stays fixed during a copy.
+    fn copy_in(&mut self, addr: u16, data: &[u8]) -> Result<(), u16> {
+        let dest = (0..data.len()).map(|i| addr.wrapping_add(i as u16));
+        for a in dest.clone() {
+            if !matches!(self.board.mem.translate(a), Region::Ram(_)) {
+                return Err(a);
+            }
+        }
+        for (a, &b) in dest.zip(data) {
+            self.set_mem_byte(a, b);
+        }
+        Ok(())
     }
 
     fn copy_out(&self, addr: u16, len: u16) -> Vec<u8> {
@@ -825,7 +829,7 @@ impl Machine {
                 let mut result = 0;
                 let addr = self.mem_word(block + 2);
                 let dest = if addr == 0 { file.address } else { addr };
-                if code == 3 && !self.copy_in(dest, &file.data) {
+                if code == 3 && self.copy_in(dest, &file.data).is_err() {
                     result = 3;
                 }
                 // As the ROM does (117124): the address the file goes to,
@@ -895,7 +899,7 @@ impl Machine {
                     let addr = self.mem_word(area + 2);
                     let dest = if addr == 0 { file.address } else { addr };
                     self.board.mem.paging = transfer;
-                    if !self.copy_in(dest, &file.data) {
+                    if self.copy_in(dest, &file.data).is_err() {
                         error = 3;
                     }
                     self.board.mem.paging = saved;
@@ -1038,16 +1042,10 @@ impl Machine {
     }
 
     /// Copy a `.bin` file into memory as the CPU currently sees it. Every
-    /// byte must land in RAM.
+    /// byte must land in RAM. On error the machine is unchanged.
     pub fn load_bin(&mut self, bin: &BinFile) -> Result<(), String> {
-        for (i, &b) in bin.data.iter().enumerate() {
-            let addr = bin.address.wrapping_add(i as u16);
-            match self.board.mem.translate(addr) {
-                Region::Ram(o) => self.board.mem.ram[o] = b,
-                _ => return Err(format!("{addr:06o} is not RAM")),
-            }
-        }
-        Ok(())
+        self.copy_in(bin.address, &bin.data)
+            .map_err(|addr| format!("{addr:06o} is not RAM"))
     }
 
     /// Start a loaded program at `pc` with a fresh stack below 1000 and

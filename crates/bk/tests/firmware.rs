@@ -117,6 +117,15 @@ fn bin_must_land_in_ram() {
         data: vec![0; 2],
     };
     assert_eq!(m.load_bin(&bin), Err("140000 is not RAM".to_string()));
+
+    // The beginning of the file fits, but its last word lands in ROM.
+    assert!(m.poke_word(0o77776, 0o7777));
+    let crossing = BinFile {
+        address: 0o77776,
+        data: vec![0; 4],
+    };
+    assert_eq!(m.load_bin(&crossing), Err("100000 is not RAM".to_string()));
+    assert_eq!(m.peek_word(0o77776), Some(0o7777));
 }
 
 /// The BK-0010 monitor calls whose names `annotations/bk0010.ann` marks as
