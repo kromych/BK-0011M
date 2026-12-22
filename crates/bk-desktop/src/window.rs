@@ -241,7 +241,6 @@ pub fn run(
             }
         }
     };
-    machine.take_audio(); // drop the sound of booting
     let mut console = console::Console::new();
     console.load_symbols(&symbols);
     if debug {

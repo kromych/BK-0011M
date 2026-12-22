@@ -547,17 +547,18 @@ fn main() {
             panel,
         )
     };
+    let result = combine([
+        result,
+        Outputs::of(&options).write(&mut machine),
+        save_disks(&machine, &disks),
+    ]);
     // A failed run may have recorded part of a tape, even within one frame.
-    // Keep those samples but never replace a tape with an empty failed take.
+    // Save those samples, but leave an existing tape alone on an empty take.
     let recording = machine
         .take_recording()
         .filter(|t| result.is_ok() || t.len_seconds() > 0.0);
-    if let Err(e) = combine([
-        result,
-        Outputs::of(&options).write(&mut machine),
-        save_recording(recording, options.record.as_deref()),
-        save_disks(&machine, &disks),
-    ]) {
+    let tape = save_recording(recording, options.record.as_deref());
+    if let Err(e) = combine([result, tape]) {
         eprintln!("bk: {e}");
         process::exit(1);
     }
@@ -670,6 +671,8 @@ fn boot_and_load(machine: &mut Machine, path: &Path, start: Option<u16>) -> Resu
     for _ in 0..BOOT_FRAMES {
         machine.run_frame();
     }
+    // Both video and sound start with the loaded program.
+    machine.take_audio();
     machine.load_bin(&bin)?;
     let start = start.unwrap_or_else(|| bin.start_address());
     machine.start_at(start);
@@ -760,6 +763,9 @@ fn run_headless(machine: &mut Machine, options: &Options) -> Result<(), String> 
         }
         run_frames(machine, options.wait, &mut recorder)?;
     }
+    // The movie ends here. A subsequent debugger session can run more
+    // instructions, but those frames aren't in the video.
+    let movie_audio = recorder.as_ref().map(|_| machine.take_audio());
     if options.debug {
         let mut console = console::Console::new();
         console.load_symbols(&symbol_text(options, machine.model()));
@@ -774,26 +780,26 @@ fn run_headless(machine: &mut Machine, options: &Options) -> Result<(), String> 
         cpu.r[6],
         if cpu.is_halted() { "  HALTED" } else { "" }
     );
+    let sound = Wav {
+        rate: machine.audio_rate(),
+        samples: movie_audio.unwrap_or_else(|| machine.take_audio()),
+    };
+    let mut outputs = Vec::new();
     if let Some(path) = &options.screenshot {
-        save_png(machine, path, panel)?;
+        outputs.push(save_png(machine, path, panel));
     }
     if let Some(path) = &options.save_state {
-        save_state(machine, path)?;
+        outputs.push(save_state(machine, path));
     }
-    Outputs::of(options).write(machine)?;
-    // The recorder has taken the sound as it went.
-    let samples = match recorder {
-        Some(r) => r.finish(machine.audio_rate())?,
-        None => machine.take_audio(),
-    };
+    if let Some(r) = recorder {
+        outputs.push(r.finish(&sound));
+    }
     if let Some(path) = &options.wav {
-        let wav = Wav {
-            rate: machine.audio_rate(),
-            samples,
-        };
-        std::fs::write(path, wav.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        outputs.push(
+            std::fs::write(path, sound.to_bytes()).map_err(|e| format!("{}: {e}", path.display())),
+        );
     }
-    Ok(())
+    combine(outputs)
 }
 
 /// Type `text` (BK key codes) as [`Machine::type_text`] does, with the same
@@ -851,7 +857,6 @@ struct Recorder {
     /// The picture alone, until the sound is added.
     silent: PathBuf,
     panel: Option<(&'static str, bool)>,
-    sound: Vec<f32>,
 }
 
 impl Recorder {
@@ -886,33 +891,26 @@ impl Recorder {
             ffmpeg,
             silent,
             panel,
-            sound: Vec::new(),
         })
     }
 
-    fn frame(&mut self, machine: &mut Machine) -> Result<(), String> {
+    fn frame(&mut self, machine: &Machine) -> Result<(), String> {
         let rgb: Vec<u8> = picture(machine, self.panel)
             .iter()
             .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
             .collect();
         let stdin = self.ffmpeg.stdin.as_mut().ok_or("ffmpeg went away")?;
-        stdin.write_all(&rgb).map_err(|e| format!("ffmpeg: {e}"))?;
-        self.sound.extend(machine.take_audio());
-        Ok(())
+        stdin.write_all(&rgb).map_err(|e| format!("ffmpeg: {e}"))
     }
 
-    /// Finish the picture, add the sound, and give the sound back.
-    fn finish(mut self, rate: u32) -> Result<Vec<f32>, String> {
+    /// Finish the picture and add the sound.
+    fn finish(mut self, sound: &Wav) -> Result<(), String> {
         drop(self.ffmpeg.stdin.take());
         let ok = self.ffmpeg.wait().map_err(|e| e.to_string())?.success();
         if !ok {
             return Err("ffmpeg failed to encode the video".into());
         }
         let wav = self.silent.with_extension("wav");
-        let sound = Wav {
-            rate,
-            samples: self.sound,
-        };
         std::fs::write(&wav, sound.to_bytes()).map_err(|e| format!("{}: {e}", wav.display()))?;
         let muxed = process::Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y", "-i"])
@@ -933,7 +931,7 @@ impl Recorder {
             ));
         }
         eprintln!("bk: recorded {}", self.path.display());
-        Ok(sound.samples)
+        Ok(())
     }
 }
 

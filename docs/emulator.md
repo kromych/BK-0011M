@@ -273,6 +273,9 @@ bk --bk0010 --load software/klad.bin
 starts it at its load address. Many programs load below 1000 so that they
 start by themselves when loaded from tape; for those the emulator starts them
 at 1000. `--start ADDR` (octal) gives another start address.
+With `--load`, video and sound recordings begin when the program starts.
+If any part of the file would land outside RAM, the load fails and leaves
+memory intact.
 
 BK-0010 programs need `--bk0010`. Most don't run on a BK-0011M: they call
 the BK-0010 monitor with `EMT`, and BOS numbers its calls differently, and
